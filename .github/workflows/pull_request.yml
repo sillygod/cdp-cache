@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ master ]
 
+permissions:
+  contents: read
+
 # A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
   # This workflow contains a single job called "build"
@@ -16,15 +19,17 @@ jobs:
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it.
+      # Runs before setup-go so that its module cache can key on go.sum.
+      - name: check out
+        uses: actions/checkout@v7
+
       - name: set up go 1.x
-        uses: actions/setup-go@v2
+        uses: actions/setup-go@v7
         with:
           go-version: '1.26'
+          cache-dependency-path: go.sum
         id: go
-
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - name: checkt out
-        uses: actions/checkout@v2
 
       # Runs test
       - name: run test
@@ -33,7 +38,11 @@ jobs:
 
       # Generate test coverage for code climate
       - name: generate test coverage
-        uses: paambaati/codeclimate-action@v2.6.0
+        uses: paambaati/codeclimate-action@v9
+        # Code Climate's test reporter download now returns 404 and its API
+        # redirects to qlty.sh, so this step is expected to fail; do not let
+        # it block the PR check.
+        continue-on-error: true
         env:
           CC_TEST_REPORTER_ID: ${{ secrets.CC_TEST_REPORTED_ID }}
         with:

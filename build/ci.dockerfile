@@ -1,4 +1,7 @@
-FROM alpine:3.11.6
+FROM alpine:3.25
+# ca-certificates: root CAs for outbound TLS (ACME, https upstreams);
+# curl: used by the HEALTHCHECK below (not in the alpine base image).
+RUN apk add --no-cache ca-certificates curl
 COPY caddy /app/caddy
 CMD ["./app/caddy", "run", "--config", "/app/Caddyfile"]
 

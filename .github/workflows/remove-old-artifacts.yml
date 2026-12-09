@@ -8,6 +8,8 @@ jobs:
   remove-old-artifacts:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: write # delete artifacts with GITHUB_TOKEN
 
     steps:
     - name: Remove old artifacts
