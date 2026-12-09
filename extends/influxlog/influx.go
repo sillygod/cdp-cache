@@ -10,8 +10,8 @@ import (
 	"github.com/sillygod/cdp-cache/pkg/helper"
 
 	"github.com/caddyserver/caddy/v2"
-	influxdb2 "github.com/influxdata/influxdb-client-go"
-	influxdb2api "github.com/influxdata/influxdb-client-go/api"
+	influxdb2 "github.com/influxdata/influxdb-client-go/v2"
+	influxdb2api "github.com/influxdata/influxdb-client-go/v2/api"
 )
 
 func init() {
@@ -60,7 +60,11 @@ func (i *influxWriteCloser) Write(b []byte) (int, error) {
 
 func (i *influxWriteCloser) Close() error {
 	i.api.Flush()
-	i.api.Close()
+	// influxdb-client-go v2 dropped Close from the api.WriteAPI interface;
+	// the concrete *api.WriteAPIImpl still has it (it is idempotent).
+	if c, ok := i.api.(interface{ Close() }); ok {
+		c.Close()
+	}
 	return nil
 }
 

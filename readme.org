@@ -13,7 +13,7 @@
 
 * Caddy Http Cache
 
-This is a http cache plugin for caddy 2.  The difference between this and cache-handler https://github.com/caddyserver/cache-handler is that this one is much easier to understand and configure.   But it does not support a =distrobuted ache=, and it needs to be compiled with golang 1.20 and caddy version v2.6.4
+This is a http cache plugin for caddy 2.  The difference between this and cache-handler https://github.com/caddyserver/cache-handler is that this one is much easier to understand and configure.   But it does not support a =distrobuted ache=, and it needs to be compiled with golang 1.26.10 or later and caddy version v2.11.9
 
 
   In fact, I am not so familiar with the part of cdn cache's mechanism so I reference the code from https://github.com/nicolasazrak/caddy-cache. which is the caddy v1's cache module. Then, I migrate the codebase to be consist with the caddy2 architecture and develop more features based on that.
@@ -85,9 +85,9 @@ This is a http cache plugin for caddy 2.  The difference between this and cache-
   #+end_src
 
   Or you can use the [[https://github.com/caddyserver/xcaddy][xcaddy]] to build the executable file.
-  Ensure you've install it by =go get -u github.com/caddyserver/xcaddy/cmd/xcaddy=
+  Ensure you've installed it by =go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest=
   #+begin_src sh
-    xcaddy build v2.6.4 --with github.com/sillygod/cdp-cache
+    xcaddy build v2.11.9 --with github.com/sillygod/cdp-cache
   #+end_src
 
   Xcaddy also provide a way to develop plugin locally.
