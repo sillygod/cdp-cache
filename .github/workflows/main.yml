@@ -6,6 +6,12 @@ on:
   push:
     branches: [ master ]
 
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/sillygod/cdp-cache/caddy
+
 # A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
   # This workflow contains a single job called "build"
@@ -13,34 +19,29 @@ jobs:
     # The type of runner that the job will run on
     name: Build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the image with GITHUB_TOKEN
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it.
+      # Runs before setup-go so that its module cache can key on go.sum.
+      - name: check out
+        uses: actions/checkout@v7
+
       - name: set up go 1.x
-        uses: actions/setup-go@v2
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.20'
+          go-version: '1.26'
+          cache-dependency-path: go.sum
         id: go
 
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - name: checkt out
-        uses: actions/checkout@v2
-
-      # Runs test
+      # Runs test and prints the total coverage in the log
       - name: run test
         run: |
-          go test -v ./...
-
-      # Generate test coverage for code climate
-      - name: generate test coverage
-        uses: paambaati/codeclimate-action@v2.6.0
-        env:
-          CC_TEST_REPORTER_ID: ${{ secrets.CC_TEST_REPORTED_ID }}
-        with:
-          debug: true
-          prefix: github.com/sillygod/cdp-cache # this is important
-          coverageCommand: go test -coverprofile=c.out ./...
-          coverageLocations: ${{ github.workspace }}/c.out:gocov
+          go test -v -coverprofile=c.out ./...
+          go tool cover -func=c.out | tail -n 1
 
       - name: build
         run: |
@@ -48,17 +49,42 @@ jobs:
           zip binarys caddy
 
       - name: upload assets
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v7
         with:
           name: binary
           path: ./binarys.zip
 
-      - name: docker build and push
-        uses: docker/build-push-action@v1
+      - name: log in to registry
+        uses: docker/login-action@v4
         with:
-          dockerfile: build/ci.dockerfile
-          registry: docker.pkg.github.com
-          repository: sillygod/cdp-cache/caddy
-          username: sillygod
+          registry: ghcr.io
+          username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-          tags: latest
+
+      - name: set up docker buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=latest
+
+      - name: docker build and push
+        uses: docker/build-push-action@v7
+        with:
+          # Path context: the image copies the caddy binary built above, which
+          # the default Git context would not contain.
+          context: .
+          file: build/ci.dockerfile
+          push: true
+          # Single-platform image without attestation manifests, as before.
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          # OCI labels; org.opencontainers.image.source links the ghcr.io
+          # package to this repository.
+          labels: ${{ steps.meta.outputs.labels }}

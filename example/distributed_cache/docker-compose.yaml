@@ -10,7 +10,7 @@ services:
       - "8500:8500"
 
   cdp: &cdp-source
-    image: golang:1.20
+    image: golang:1.26
     container_name: cdp
     volumes:
       - cdp:/go/

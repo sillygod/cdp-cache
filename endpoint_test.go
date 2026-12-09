@@ -47,12 +47,15 @@ func (suite *CacheEndpointTestSuite) assertKeyIn(key string, keys []string, msgA
 func (suite *CacheEndpointTestSuite) SetupSuite() {
 	suite.caddyTester = caddytest.NewTester(suite.T())
 	suite.url = "http://localhost:9898/hello"
-	caddytest.Default.AdminPort = 2019
-	// HACK: I don't know why caddytest will re-spwan a server which admin's port is 2019 different from the origin port in the caddytest
-	// This way, the test can run smoothly.
-	suite.admin_url = fmt.Sprintf("http://localhost:%d", caddytest.Default.AdminPort)
-	suite.caddyTester.InitServer(`
+	// caddytest (since caddy v2.7) copies caddytest.Default into the Tester at
+	// NewTester and checks the loaded config through that admin port, so the
+	// config must keep the admin endpoint there (default 2999); without an
+	// `admin` option caddy would move the admin endpoint to :2019.
+	adminPort := caddytest.Default.AdminPort
+	suite.admin_url = fmt.Sprintf("http://localhost:%d", adminPort)
+	suite.caddyTester.InitServer(fmt.Sprintf(`
 	{
+		admin localhost:%d
 		order http_cache before reverse_proxy
 	}
 
@@ -72,7 +75,7 @@ func (suite *CacheEndpointTestSuite) SetupSuite() {
 		respond /hello 200 {
 			body "hope anything will be good"
 		}
-	}`, "caddyfile")
+	}`, adminPort), "caddyfile")
 }
 
 func (suite *CacheEndpointTestSuite) TestListCacheKeys() {
