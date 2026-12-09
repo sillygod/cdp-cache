@@ -31,25 +31,11 @@ jobs:
           cache-dependency-path: go.sum
         id: go
 
-      # Runs test
+      # Runs test and prints the total coverage in the log
       - name: run test
         run: |
-          go test -v ./...
-
-      # Generate test coverage for code climate
-      - name: generate test coverage
-        uses: paambaati/codeclimate-action@v9
-        # Code Climate's test reporter download now returns 404 and its API
-        # redirects to qlty.sh, so this step is expected to fail; do not let
-        # it block the PR check.
-        continue-on-error: true
-        env:
-          CC_TEST_REPORTER_ID: ${{ secrets.CC_TEST_REPORTED_ID }}
-        with:
-          debug: true
-          prefix: github.com/sillygod/cdp-cache
-          coverageCommand: go test -coverprofile=c.out ./...
-          coverageLocations: ${{ github.workspace }}/c.out:gocov
+          go test -v -coverprofile=c.out ./...
+          go tool cover -func=c.out | tail -n 1
 
       - name: build
         run: |

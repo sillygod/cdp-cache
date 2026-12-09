@@ -10,9 +10,7 @@ permissions:
   contents: read
 
 env:
-  # docker.pkg.github.com is the legacy GitHub Packages Docker registry; kept
-  # as-is so the pushed image name does not change.
-  IMAGE: docker.pkg.github.com/sillygod/cdp-cache/caddy
+  IMAGE: ghcr.io/sillygod/cdp-cache/caddy
 
 jobs:
   build:
@@ -55,8 +53,8 @@ jobs:
       - name: log in to registry
         uses: docker/login-action@v4
         with:
-          registry: docker.pkg.github.com
-          username: sillygod
+          registry: ghcr.io
+          username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: set up docker buildx
@@ -86,3 +84,6 @@ jobs:
           # Single-platform image without attestation manifests, as before.
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
+          # OCI labels; org.opencontainers.image.source links the ghcr.io
+          # package to this repository.
+          labels: ${{ steps.meta.outputs.labels }}

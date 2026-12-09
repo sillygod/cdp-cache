@@ -6,9 +6,6 @@
 
 
 #+HTML: <a href="https://goreportcard.com/report/github.com/sillygod/cdp-cache"><img src="https://goreportcard.com/badge/github.com/sillygod/cdp-cache" /></a>
-#+HTML: </div>
-
-#+HTML: <a href="https://codeclimate.com/github/sillygod/cdp-cache/test_coverage"><img src="https://api.codeclimate.com/v1/badges/a99b4ae948836cdedd12/test_coverage" /></a>
 
 
 * Caddy Http Cache
@@ -109,7 +106,7 @@ This is a http cache plugin for caddy 2.  The difference between this and cache-
 
   Or if you are preferred to use the docker
   #+begin_src sh
-    docker run -it -p80:80 -p443:443 -v [the path of caddyfile]:/app/Caddyfile docker.pkg.github.com/sillygod/cdp-cache/caddy:latest
+    docker run -it -p80:80 -p443:443 -v [the path of caddyfile]:/app/Caddyfile ghcr.io/sillygod/cdp-cache/caddy:latest
   #+end_src
 
 * Configuration

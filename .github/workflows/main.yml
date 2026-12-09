@@ -10,9 +10,7 @@ permissions:
   contents: read
 
 env:
-  # docker.pkg.github.com is the legacy GitHub Packages Docker registry; kept
-  # as-is so the pushed image name does not change.
-  IMAGE: docker.pkg.github.com/sillygod/cdp-cache/caddy
+  IMAGE: ghcr.io/sillygod/cdp-cache/caddy
 
 # A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
@@ -39,25 +37,11 @@ jobs:
           cache-dependency-path: go.sum
         id: go
 
-      # Runs test
+      # Runs test and prints the total coverage in the log
       - name: run test
         run: |
-          go test -v ./...
-
-      # Generate test coverage for code climate
-      - name: generate test coverage
-        uses: paambaati/codeclimate-action@v9
-        # Code Climate's test reporter download now returns 404 and its API
-        # redirects to qlty.sh, so this step is expected to fail; do not let
-        # it block the build and image push.
-        continue-on-error: true
-        env:
-          CC_TEST_REPORTER_ID: ${{ secrets.CC_TEST_REPORTED_ID }}
-        with:
-          debug: true
-          prefix: github.com/sillygod/cdp-cache # this is important
-          coverageCommand: go test -coverprofile=c.out ./...
-          coverageLocations: ${{ github.workspace }}/c.out:gocov
+          go test -v -coverprofile=c.out ./...
+          go tool cover -func=c.out | tail -n 1
 
       - name: build
         run: |
@@ -73,8 +57,8 @@ jobs:
       - name: log in to registry
         uses: docker/login-action@v4
         with:
-          registry: docker.pkg.github.com
-          username: sillygod
+          registry: ghcr.io
+          username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: set up docker buildx
@@ -101,3 +85,6 @@ jobs:
           # Single-platform image without attestation manifests, as before.
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
+          # OCI labels; org.opencontainers.image.source links the ghcr.io
+          # package to this repository.
+          labels: ${{ steps.meta.outputs.labels }}
