@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"path"
 	"sort"
 	"sync"
@@ -64,7 +65,25 @@ func (suite *StorageConsulTestSuite) initConsulSg(port string) error {
 		return err
 	}
 
+	// waiting Locks end their blocking query sooner than consul's 15s
+	suite.sg.lockWaitTime = testLockWaitTime
+	suite.sg2.lockWaitTime = testLockWaitTime
+
 	return nil
+}
+
+const testLockWaitTime = 3 * time.Second
+
+// withPrefix returns a Storage on the same consul as suite.sg, with
+// key_prefix prefix.
+func (suite *StorageConsulTestSuite) withPrefix(prefix string) *Storage {
+	return &Storage{
+		Client:       suite.sg.Client,
+		KV:           suite.sg.KV,
+		Config:       &Config{KeyPrefix: prefix},
+		locks:        &lockSet{keys: make(map[string]*keyLock)},
+		lockWaitTime: testLockWaitTime,
+	}
 }
 
 func (suite *StorageConsulTestSuite) SetupSuite() {
@@ -89,10 +108,12 @@ func (suite *StorageConsulTestSuite) SetupSuite() {
 
 }
 
-// SetupTest gives every test an empty key space.
+// SetupTest gives every test an empty consul kv store and no session left
+// by the previous test.
 func (suite *StorageConsulTestSuite) SetupTest() {
-	_, err := suite.sg.KV.DeleteTree(suite.sg.Config.KeyPrefix+"/", nil)
+	_, err := suite.sg.KV.DeleteTree("", nil)
 	suite.Require().NoError(err)
+	suite.Eventually(func() bool { return suite.sessions() == 0 }, 2*testLockWaitTime, 50*time.Millisecond)
 }
 
 func (suite *StorageConsulTestSuite) TearDownSuite() {
@@ -179,7 +200,7 @@ func (suite *StorageConsulTestSuite) TestStat() {
 
 func (suite *StorageConsulTestSuite) TestStatFile() {
 	ctx := context.Background()
-	before := time.Now()
+	before := time.Now().Truncate(time.Millisecond) // stored with ms precision
 	suite.Require().NoError(suite.sg.Store(ctx, "certs/example.com/example.com.crt", []byte(`12345`)))
 	after := time.Now()
 
@@ -190,6 +211,7 @@ func (suite *StorageConsulTestSuite) TestStatFile() {
 	suite.Equal(int64(5), info.Size)
 	suite.False(info.Modified.Before(before), "modified %v before %v", info.Modified, before)
 	suite.False(info.Modified.After(after), "modified %v after %v", info.Modified, after)
+	suite.Equal(time.UTC, info.Modified.Location())
 }
 
 func (suite *StorageConsulTestSuite) TestStatDirectory() {
@@ -487,8 +509,8 @@ func (suite *StorageConsulTestSuite) TestLockConcurrent() {
 
 	suite.Equal(int32(2*perInstance), done)
 	suite.Equal(int32(1), maxHolders)
-	suite.Empty(suite.sg.locks.locks)
-	suite.Empty(suite.sg2.locks.locks)
+	suite.Empty(suite.sg.locks.keys)
+	suite.Empty(suite.sg2.locks.keys)
 	suite.Eventually(func() bool { return suite.sessions() == 0 }, 5*time.Second, 50*time.Millisecond)
 }
 
@@ -532,9 +554,9 @@ func (suite *StorageConsulTestSuite) TestLockContextCanceled() {
 	err := suite.sg2.Lock(ctx, key)
 	suite.Require().Error(err)
 	suite.True(errors.Is(err, context.DeadlineExceeded), "err: %v", err)
-	// promptly, not after consul's 15s blocking query
-	suite.Less(time.Since(start), 2*time.Second)
-	suite.Empty(suite.sg2.locks.locks)
+	// promptly, not when the current blocking query ends (after 3s)
+	suite.Less(time.Since(start), testLockWaitTime-time.Second)
+	suite.Empty(suite.sg2.locks.keys)
 	suite.Error(suite.sg2.Unlock(context.Background(), key))
 
 	// already canceled: returns at once
@@ -546,7 +568,7 @@ func (suite *StorageConsulTestSuite) TestLockContextCanceled() {
 
 	// only the holder's session is left once the waiting lock attempts,
 	// which end with their current blocking query, have cleaned up
-	suite.Eventually(func() bool { return suite.sessions() == 1 }, 20*time.Second, 100*time.Millisecond)
+	suite.Eventually(func() bool { return suite.sessions() == 1 }, 2*testLockWaitTime, 100*time.Millisecond)
 
 	suite.Require().NoError(suite.sg.Unlock(context.Background(), key))
 	suite.Eventually(func() bool { return suite.sessions() == 0 }, 5*time.Second, 50*time.Millisecond)
@@ -555,6 +577,220 @@ func (suite *StorageConsulTestSuite) TestLockContextCanceled() {
 func (suite *StorageConsulTestSuite) TestUnlockNotLocked() {
 	err := suite.sg.Unlock(context.Background(), "example.com/never-locked")
 	suite.Error(err)
+}
+
+// An idle key and a canceled context: no lock, no consul session.
+func (suite *StorageConsulTestSuite) TestLockIdleKeyCanceledContext() {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for i := 0; i < 20; i++ {
+		suite.ErrorIs(suite.sg.Lock(ctx, "example.com/idle"), context.Canceled)
+	}
+	suite.Empty(suite.sg.locks.keys)
+	suite.Equal(0, suite.sessions())
+	suite.False(suite.sg.Exists(context.Background(), "example.com/idle"))
+}
+
+// Goroutines of one instance wait for each other locally: while one holds
+// the lock, the others hold no consul session, and Unlock always releases
+// the caller's own consul lock.
+func (suite *StorageConsulTestSuite) TestLockWaitsLocallyInSameInstance() {
+	ctx := context.Background()
+	const key = "example.com/local"
+
+	suite.Require().NoError(suite.sg.Lock(ctx, key))
+	suite.Equal(1, suite.sessions())
+
+	acquired := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func() { acquired <- suite.sg.Lock(ctx, key) }()
+	}
+	time.Sleep(300 * time.Millisecond)
+	suite.Equal(1, suite.sessions(), "waiters of the same instance must not hold sessions")
+	suite.Len(acquired, 0)
+
+	for i := 0; i < 3; i++ {
+		suite.Require().NoError(suite.sg.Unlock(ctx, key))
+		suite.Require().NoError(<-acquired)
+	}
+	suite.Require().NoError(suite.sg.Unlock(ctx, key))
+	suite.Empty(suite.sg.locks.keys)
+	suite.Error(suite.sg.Unlock(ctx, key))
+}
+
+func (suite *StorageConsulTestSuite) TestLockKeysAreNormalized() {
+	ctx := context.Background()
+
+	suite.Require().NoError(suite.sg.Lock(ctx, "example.com//norm"))
+	// the same lock, spelled differently
+	suite.Require().NoError(suite.sg.Unlock(ctx, "/example.com/norm/"))
+
+	suite.Error(suite.sg.Lock(ctx, ""))
+	suite.Error(suite.sg.Lock(ctx, "/"))
+	suite.Error(suite.sg.Lock(ctx, "a/.."))
+}
+
+func TestCleanKeyAndGenerateKey(t *testing.T) {
+	cases := []struct {
+		prefix, key, consulKey, dir string
+	}{
+		{"caddy_https", "a/b", "caddy_https/a/b", "caddy_https/a/b/"},
+		{"caddy_https", "", "caddy_https", "caddy_https/"},
+		{"caddy_https", "/", "caddy_https", "caddy_https/"},
+		{"caddy_https", "//a//b/", "caddy_https/a/b", "caddy_https/a/b/"},
+		{"caddy_https", "../other", "caddy_https/other", "caddy_https/other/"},
+		{"caddy_https", "a/../..", "caddy_https", "caddy_https/"},
+		{"/caddy_https/", "a", "caddy_https/a", "caddy_https/a/"},
+		{"/", "a", "a", "a/"},
+		{"/", "", "", ""},
+		{"", "", "", ""},
+		{"", "/", "", ""},
+		{"", "//", "", ""},
+		{"", "..", "", ""},
+		{"", "../a", "a", "a/"},
+		{"x/../..", "a", "a", "a/"},
+	}
+	for _, c := range cases {
+		s := &Storage{Config: &Config{KeyPrefix: c.prefix}}
+		if got := s.generateKey(c.key); got != c.consulKey {
+			t.Errorf("prefix %q key %q: generateKey = %q, want %q", c.prefix, c.key, got, c.consulKey)
+		}
+		if got := s.dirPrefix(c.key); got != c.dir {
+			t.Errorf("prefix %q key %q: dirPrefix = %q, want %q", c.prefix, c.key, got, c.dir)
+		}
+	}
+}
+
+func (suite *StorageConsulTestSuite) TestDotDotStaysUnderKeyPrefix() {
+	ctx := context.Background()
+	_, err := suite.sg.KV.Put(&api.KVPair{Key: "outside/keep", Value: []byte(`x`)}, nil)
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(suite.sg.Store(ctx, "../outside/new", []byte(`OOOK`)))
+	kv, _, err := suite.sg.KV.Get("caddy_https/outside/new", nil)
+	suite.Require().NoError(err)
+	suite.NotNil(kv, "stored under the key prefix")
+
+	suite.NoError(suite.sg.Delete(ctx, "../outside"))
+	suite.False(suite.sg.Exists(ctx, "outside/new"))
+	kv, _, err = suite.sg.KV.Get("outside/keep", nil)
+	suite.Require().NoError(err)
+	suite.NotNil(kv, "a key outside the key prefix must survive")
+
+	for _, root := range []string{"", "/", "//", "..", "a/../.."} {
+		suite.Error(suite.sg.Delete(ctx, root), root)
+	}
+}
+
+// Without a key prefix the storage root is the consul root, which consul
+// refuses as a key.
+func (suite *StorageConsulTestSuite) TestEmptyKeyPrefix() {
+	ctx := context.Background()
+	sg := suite.withPrefix("")
+	suite.Require().NoError(sg.Store(ctx, "certs/a.crt", []byte(`OOOK`)))
+
+	for _, root := range []string{"", "/", "//"} {
+		_, err := sg.Load(ctx, root)
+		suite.ErrorIs(err, fs.ErrNotExist, root)
+
+		info, err := sg.Stat(ctx, root)
+		suite.Require().NoError(err, root)
+		suite.False(info.IsTerminal, root)
+		suite.False(info.Modified.IsZero(), root)
+
+		suite.True(sg.Exists(ctx, root), root)
+
+		keys, err := sg.List(ctx, root, false)
+		suite.Require().NoError(err, root)
+		suite.Equal([]string{"certs"}, keys, root)
+
+		suite.Error(sg.Delete(ctx, root), root)
+		suite.Error(sg.Store(ctx, root, []byte(`x`)), root)
+	}
+	suite.True(sg.Exists(ctx, "certs/a.crt"), "nothing deleted")
+
+	keys, err := sg.List(ctx, "/certs/", true)
+	suite.Require().NoError(err)
+	suite.Equal([]string{"certs/a.crt"}, keys)
+}
+
+// A key prefix with a leading "/" is the same as without it.
+func (suite *StorageConsulTestSuite) TestKeyPrefixLeadingSlash() {
+	ctx := context.Background()
+	sg := suite.withPrefix("/caddy_https/")
+	suite.Require().NoError(sg.Store(ctx, "acme/ca/users/a@example.com/a.json", []byte(`OOOK`)))
+
+	keys, err := sg.List(ctx, "acme/ca/users", false)
+	suite.Require().NoError(err)
+	suite.Equal([]string{"acme/ca/users/a@example.com"}, keys)
+
+	value, err := suite.sg.Load(ctx, "acme/ca/users/a@example.com/a.json")
+	suite.Require().NoError(err)
+	suite.Equal([]byte(`OOOK`), value)
+}
+
+// Only Flags written by Store count as a modification time: not consul
+// lock entries, semaphores or anything else another writer puts there.
+func (suite *StorageConsulTestSuite) TestStatIgnoresForeignFlags() {
+	ctx := context.Background()
+	suite.store("certs/example.com/example.com.crt")
+	file, err := suite.sg.Stat(ctx, "certs/example.com/example.com.crt")
+	suite.Require().NoError(err)
+
+	// a lock entry left in the directory, as consul leaves it after Unlock
+	suite.Require().NoError(suite.sg.Lock(ctx, "certs/example.com/lock"))
+	suite.Require().NoError(suite.sg.Unlock(ctx, "certs/example.com/lock"))
+	kv, _, err := suite.sg.KV.Get("caddy_https/certs/example.com/lock", nil)
+	suite.Require().NoError(err)
+	suite.Require().NotNil(kv)
+	suite.Equal(uint64(api.LockFlagValue), kv.Flags)
+
+	for i, flags := range []uint64{api.SemaphoreFlagValue, 1, 1 << 62, math.MaxUint64} {
+		_, err := suite.sg.KV.Put(&api.KVPair{
+			Key:   fmt.Sprintf("caddy_https/certs/example.com/foreign%d", i),
+			Flags: flags,
+		}, nil)
+		suite.Require().NoError(err)
+	}
+
+	info, err := suite.sg.Stat(ctx, "certs/example.com")
+	suite.Require().NoError(err)
+	suite.True(file.Modified.Equal(info.Modified), "modified %v, want %v", info.Modified, file.Modified)
+
+	info, err = suite.sg.Stat(ctx, "certs/example.com/lock")
+	suite.Require().NoError(err)
+	suite.True(info.Modified.IsZero())
+}
+
+func TestModifiedFlags(t *testing.T) {
+	now := time.Now()
+	got := modifiedTime(modifiedFlags(now))
+	if !got.Equal(now.Truncate(time.Millisecond)) || got.Location() != time.UTC {
+		t.Errorf("round trip of %v gave %v", now, got)
+	}
+	for _, flags := range []uint64{0, 1, api.LockFlagValue, api.SemaphoreFlagValue, math.MaxUint64, uint64(now.UnixNano())} {
+		if got := modifiedTime(flags); !got.IsZero() {
+			t.Errorf("flags %#x: modified %v, want none", flags, got)
+		}
+	}
+}
+
+// A canceled context surfaces as context.Canceled in the error chain.
+func (suite *StorageConsulTestSuite) TestCanceledContextErrors() {
+	suite.store("certs/a.crt")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	suite.ErrorIs(suite.sg.Store(ctx, "certs/b.crt", []byte(`x`)), context.Canceled)
+	_, err := suite.sg.Load(ctx, "certs/a.crt")
+	suite.ErrorIs(err, context.Canceled)
+	_, err = suite.sg.Stat(ctx, "certs/a.crt")
+	suite.ErrorIs(err, context.Canceled)
+	_, err = suite.sg.List(ctx, "certs", false)
+	suite.ErrorIs(err, context.Canceled)
+	suite.ErrorIs(suite.sg.Delete(ctx, "certs/a.crt"), context.Canceled)
+	suite.ErrorIs(suite.sg.Lock(ctx, "certs/lock"), context.Canceled)
 }
 
 func TestStorageConsulTestSuite(t *testing.T) {

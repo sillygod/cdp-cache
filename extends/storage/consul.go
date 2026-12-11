@@ -26,6 +26,10 @@ type Storage struct {
 	locks  *lockSet
 	KV     *api.KV
 	Config *Config
+
+	// lockWaitTime bounds each blocking query of a waiting Lock; zero means
+	// the consul api default (api.DefaultLockWaitTime, 15s). Tests shorten it.
+	lockWaitTime time.Duration
 }
 
 // CaddyModule returns the Caddy module information
@@ -58,11 +62,11 @@ func (s *Storage) Provision(ctx caddy.Context) error {
 
 	s.Client = client
 	if _, err := s.Client.Agent().NodeName(); err != nil {
-		return fmt.Errorf("err: %s, unable to ping consul", err.Error())
+		return fmt.Errorf("err: %w, unable to ping consul", err)
 	}
 
 	s.KV = s.Client.KV()
-	s.locks = &lockSet{locks: make(map[string]*api.Lock)}
+	s.locks = &lockSet{keys: make(map[string]*keyLock)}
 
 	return nil
 }
@@ -77,20 +81,35 @@ func (s *Storage) Cleanup() error {
 	return nil
 }
 
+// cleanKey normalizes a key or key prefix: no leading, trailing or repeated
+// "/", and no "." or ".." elements, so that it cannot climb out of the key
+// prefix. The root is "".
+func cleanKey(key string) string {
+	return strings.Trim(path.Clean("/"+key), "/")
+}
+
+// generateKey returns the consul key for key, under the key prefix.
 func (s *Storage) generateKey(key string) string {
 	// https://www.consul.io/commands/kv/get
-	return path.Join(s.Config.KeyPrefix, key)
+	prefix, key := cleanKey(s.Config.KeyPrefix), cleanKey(key)
+	switch {
+	case prefix == "":
+		return key
+	case key == "":
+		return prefix
+	default:
+		return prefix + "/" + key
+	}
 }
 
 // dirPrefix returns the consul key prefix under which the children of key
-// (seen as a directory) live. It always ends with "/" unless it is empty,
-// which happens only for the root when no key prefix is configured.
+// (seen as a directory) live. It ends with "/", unless it is "": the root
+// of the consul kv store, when no key prefix is configured.
 func (s *Storage) dirPrefix(key string) string {
-	k := s.generateKey(key)
-	if k == "" || k == "." {
-		return ""
+	if k := s.generateKey(key); k != "" {
+		return k + "/"
 	}
-	return k + "/"
+	return ""
 }
 
 func queryOptions(ctx context.Context) *api.QueryOptions {
@@ -101,41 +120,67 @@ func writeOptions(ctx context.Context) *api.WriteOptions {
 	return (&api.WriteOptions{}).WithContext(ctx)
 }
 
-// Consul KV has no modification time, so Store records the write time as
-// unix nanoseconds in the pair's Flags, an opaque uint64 consul keeps for
-// clients. Keys written before this (Flags 0) and consul lock entries
-// (Flags api.LockFlagValue) have no known modification time.
+// Consul KV has no modification time, so Store records the write time in
+// the pair's Flags, an opaque uint64 consul keeps for clients: a 16-bit
+// magic number in the high bits, unix milliseconds in the low 48 bits.
+// Flags without the magic number (0 for keys stored by earlier versions,
+// api.LockFlagValue for consul locks, whatever other writers use) carry no
+// known modification time.
+const (
+	modifiedMagic     = 0xcdca
+	modifiedMagicMask = 0xffff << 48
+	modifiedTimeMask  = 1<<48 - 1
+)
+
 func modifiedFlags(t time.Time) uint64 {
-	return uint64(t.UnixNano())
+	return modifiedMagic<<48 | uint64(t.UnixMilli())&modifiedTimeMask
 }
 
 func modifiedTime(flags uint64) time.Time {
-	if flags == 0 || flags == api.LockFlagValue {
+	if flags&modifiedMagicMask != modifiedMagic<<48 {
 		return time.Time{}
 	}
-	return time.Unix(0, int64(flags))
+	return time.UnixMilli(int64(flags & modifiedTimeMask)).UTC()
 }
 
 // Store stores the key into consul's kv store
 func (s *Storage) Store(ctx context.Context, key string, value []byte) error {
+	if cleanKey(key) == "" {
+		return fmt.Errorf("unable to store data: empty key: %q", key)
+	}
+	k := s.generateKey(key)
+
 	kv := &api.KVPair{
-		Key:   s.generateKey(key),
+		Key:   k,
 		Value: value,
 		Flags: modifiedFlags(time.Now()),
 	}
 
 	if _, err := s.KV.Put(kv, writeOptions(ctx)); err != nil {
-		return fmt.Errorf("unable to store data: %s, key: %s", err.Error(), key)
+		return fmt.Errorf("unable to store data: %w, key: %s", err, k)
 	}
 
 	return nil
 }
 
+// get returns the pair stored at consul key k, or nil if there is none.
+// Consul refuses the empty key, the root, which never holds a value.
+func (s *Storage) get(ctx context.Context, k string) (*api.KVPair, error) {
+	if k == "" {
+		return nil, nil
+	}
+	kv, _, err := s.KV.Get(k, queryOptions(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("unable to get data: %w, key: %s", err, k)
+	}
+	return kv, nil
+}
+
 // Load retrieves the value at key.
 func (s *Storage) Load(ctx context.Context, key string) ([]byte, error) {
-	kv, _, err := s.KV.Get(s.generateKey(key), queryOptions(ctx))
+	kv, err := s.get(ctx, s.generateKey(key))
 	if err != nil {
-		return nil, fmt.Errorf("unable to get data: %s, key: %s", err.Error(), s.generateKey(key))
+		return nil, err
 	}
 
 	if kv == nil {
@@ -147,16 +192,21 @@ func (s *Storage) Load(ctx context.Context, key string) ([]byte, error) {
 
 // Delete deletes key. If key is a directory (a prefix of other keys), all
 // keys under it are deleted too. It is not an error if key does not exist.
+// The root, key "", is refused: it would delete everything under the key
+// prefix, the locks of other instances included, or without a key prefix
+// the whole consul kv store.
 func (s *Storage) Delete(ctx context.Context, key string) error {
-	if _, err := s.KV.Delete(s.generateKey(key), writeOptions(ctx)); err != nil {
-		return fmt.Errorf("unable to delete data: %s, key: %s", err.Error(), s.generateKey(key))
+	if cleanKey(key) == "" {
+		return fmt.Errorf("refusing to delete the storage root, key: %q", key)
 	}
 
-	// never DeleteTree("") : that would wipe the whole consul kv store
-	if dir := s.dirPrefix(key); dir != "" {
-		if _, err := s.KV.DeleteTree(dir, writeOptions(ctx)); err != nil {
-			return fmt.Errorf("unable to delete data: %s, key: %s", err.Error(), dir)
-		}
+	k := s.generateKey(key)
+	if _, err := s.KV.Delete(k, writeOptions(ctx)); err != nil {
+		return fmt.Errorf("unable to delete data: %w, key: %s", err, k)
+	}
+
+	if _, err := s.KV.DeleteTree(k+"/", writeOptions(ctx)); err != nil {
+		return fmt.Errorf("unable to delete data: %w, key: %s/", err, k)
 	}
 
 	return nil
@@ -165,7 +215,7 @@ func (s *Storage) Delete(ctx context.Context, key string) error {
 // Exists returns true if the key exists either as a directory (prefix to
 // other keys) or a file, and there was no error checking.
 func (s *Storage) Exists(ctx context.Context, key string) bool {
-	kv, _, err := s.KV.Get(s.generateKey(key), queryOptions(ctx))
+	kv, err := s.get(ctx, s.generateKey(key))
 	if err != nil {
 		return false
 	}
@@ -193,13 +243,14 @@ func (s *Storage) List(ctx context.Context, prefix string, recursive bool) ([]st
 
 	keys, _, err := s.KV.Keys(dir, separator, queryOptions(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("unable to list keys: %s, prefix: %s", err.Error(), dir)
+		return nil, fmt.Errorf("unable to list keys: %w, prefix: %s", err, dir)
 	}
 
 	if len(keys) == 0 {
 		return nil, fs.ErrNotExist
 	}
 
+	prefix = cleanKey(prefix)
 	seen := map[string]struct{}{}
 	for _, key := range keys {
 		// with a separator, consul returns directories as "dir/"
@@ -231,9 +282,9 @@ func (s *Storage) List(ctx context.Context, prefix string, recursive bool) ([]st
 // (IsTerminal true); a key that only prefixes other keys is a directory
 // (IsTerminal false), whose Modified is the latest one among its files.
 func (s *Storage) Stat(ctx context.Context, key string) (certmagic.KeyInfo, error) {
-	kv, _, err := s.KV.Get(s.generateKey(key), queryOptions(ctx))
+	kv, err := s.get(ctx, s.generateKey(key))
 	if err != nil {
-		return certmagic.KeyInfo{}, fmt.Errorf("unable to get data: %s, key: %s", err.Error(), s.generateKey(key))
+		return certmagic.KeyInfo{}, err
 	}
 
 	if kv != nil {
@@ -245,10 +296,12 @@ func (s *Storage) Stat(ctx context.Context, key string) (certmagic.KeyInfo, erro
 		}, nil
 	}
 
+	// Consul has no metadata-only listing, so this fetches the values too.
+	// certmagic stats small directories (one ACME account each).
 	dir := s.dirPrefix(key)
 	pairs, _, err := s.KV.List(dir, queryOptions(ctx))
 	if err != nil {
-		return certmagic.KeyInfo{}, fmt.Errorf("unable to list data: %s, prefix: %s", err.Error(), dir)
+		return certmagic.KeyInfo{}, fmt.Errorf("unable to list data: %w, prefix: %s", err, dir)
 	}
 
 	if len(pairs) == 0 {
@@ -265,24 +318,93 @@ func (s *Storage) Stat(ctx context.Context, key string) (certmagic.KeyInfo, erro
 	return info, nil
 }
 
-// lockSet holds the consul locks this Storage has acquired, by name.
+// lockSet holds the locks of this Storage, by consul key.
 type lockSet struct {
-	mu    sync.Mutex
-	locks map[string]*api.Lock
+	mu   sync.Mutex
+	keys map[string]*keyLock
+}
+
+// keyLock serializes the goroutines of this Storage on one key: only the
+// one holding sem waits for or holds the consul lock, so the consul lock
+// recorded here is always that goroutine's, even if its session expired
+// meanwhile. The others wait here, without a consul session.
+type keyLock struct {
+	sem    chan struct{} // a token in it: held by a goroutine of this Storage
+	consul *api.Lock     // the consul lock, while held; guarded by lockSet.mu
+	refs   int           // goroutines holding or waiting; guarded by lockSet.mu
+}
+
+func (ls *lockSet) acquire(k string) *keyLock {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	kl := ls.keys[k]
+	if kl == nil {
+		kl = &keyLock{sem: make(chan struct{}, 1)}
+		ls.keys[k] = kl
+	}
+	kl.refs++
+	return kl
+}
+
+func (ls *lockSet) release(k string, kl *keyLock) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	kl.refs--
+	if kl.refs == 0 {
+		delete(ls.keys, k)
+	}
 }
 
 // Lock acquires the lock for key, blocking until it is obtained or ctx is
 // done. Like any certmagic.Locker, a second Lock of the same key, from this
 // instance or another one, blocks until the first is unlocked.
 func (s *Storage) Lock(ctx context.Context, key string) error {
-	lock, err := s.Client.LockKey(s.generateKey(key))
+	k := s.generateKey(key)
+	if cleanKey(key) == "" {
+		return fmt.Errorf("unable to lock: empty lock name: %q", key)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("err: %w, unable to lock: %s", err, k)
+	}
+
+	kl := s.locks.acquire(k)
+	select {
+	case kl.sem <- struct{}{}:
+	case <-ctx.Done():
+		s.locks.release(k, kl)
+		return fmt.Errorf("err: %w, unable to lock: %s", ctx.Err(), k)
+	}
+
+	lock, err := s.lockConsul(ctx, k)
 	if err != nil {
-		return fmt.Errorf("err: %s, could not create lock for key: %s", err.Error(), s.generateKey(key))
+		<-kl.sem
+		s.locks.release(k, kl)
+		return err
+	}
+
+	s.locks.mu.Lock()
+	kl.consul = lock
+	s.locks.mu.Unlock()
+
+	return nil
+}
+
+// lockConsul acquires the consul lock on consul key k.
+func (s *Storage) lockConsul(ctx context.Context, k string) (*api.Lock, error) {
+	// ctx may have ended while this goroutine waited for its local turn
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("err: %w, unable to lock: %s", err, k)
+	}
+
+	lock, err := s.Client.LockOpts(&api.LockOptions{Key: k, LockWaitTime: s.lockWaitTime})
+	if err != nil {
+		return nil, fmt.Errorf("err: %w, could not create lock for key: %s", err, k)
 	}
 
 	// lock.Lock checks its stop channel only between blocking queries, which
-	// last up to api.DefaultLockWaitTime (15s), so wait for it here instead
-	// to return as soon as ctx is done.
+	// last up to the lock wait time, so wait for it here instead to return as
+	// soon as ctx is done.
 	type result struct {
 		lostCh <-chan struct{}
 		err    error
@@ -306,42 +428,46 @@ func (s *Storage) Lock(ctx context.Context, key string) error {
 				_ = lock.Unlock()
 			}
 		}()
-		return fmt.Errorf("err: %w, unable to lock: %s", ctx.Err(), s.generateKey(key))
+		return nil, fmt.Errorf("err: %w, unable to lock: %s", ctx.Err(), k)
 	}
 
 	if res.err != nil {
-		return fmt.Errorf("err: %s, unable to lock: %s", res.err.Error(), s.generateKey(key))
+		return nil, fmt.Errorf("err: %w, unable to lock: %s", res.err, k)
 	}
 
 	if res.lostCh == nil {
-		return fmt.Errorf("unable to lock: %s", s.generateKey(key))
+		return nil, fmt.Errorf("unable to lock: %s", k)
 	}
 
-	s.locks.mu.Lock()
-	s.locks.locks[key] = lock
-	s.locks.mu.Unlock()
-
-	return nil
+	return lock, nil
 }
 
 // Unlock releases the lock for key. It is an error to unlock a key this
 // instance does not hold.
 func (s *Storage) Unlock(ctx context.Context, key string) error {
-	// Forget the lock before releasing it in consul: once released, another
-	// Lock of the same key in this instance may acquire it and record its own.
+	k := s.generateKey(key)
+
 	s.locks.mu.Lock()
-	lock, exists := s.locks.locks[key]
-	delete(s.locks.locks, key)
+	kl := s.locks.keys[k]
+	var lock *api.Lock
+	if kl != nil {
+		lock, kl.consul = kl.consul, nil
+	}
 	s.locks.mu.Unlock()
 
-	if !exists {
-		return fmt.Errorf("lock key: %s not found", s.generateKey(key))
+	if lock == nil {
+		return fmt.Errorf("lock key: %s not found", k)
 	}
 
-	// Even when the release fails, the consul api stops renewing and
-	// destroys the lock's session, so consul frees the lock on its own.
-	if err := lock.Unlock(); err != nil {
-		return fmt.Errorf("unable to unlock: %s, key: %s", err.Error(), s.generateKey(key))
+	// Release in consul before letting the next goroutine of this instance
+	// go for it. Even when the release fails, the consul api stops renewing
+	// and destroys the lock's session, so consul frees the lock on its own.
+	err := lock.Unlock()
+	<-kl.sem
+	s.locks.release(k, kl)
+
+	if err != nil {
+		return fmt.Errorf("unable to unlock: %w, key: %s", err, k)
 	}
 
 	return nil
